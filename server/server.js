@@ -3507,10 +3507,27 @@ app.get("/api/expenses", async (req, res) => {
     console.log("GET /api/expenses");
     await ensureExpensesTable();
 
+    const from = typeof req.query.from === "string" ? req.query.from.trim() : "";
+    const to = typeof req.query.to === "string" ? req.query.to.trim() : "";
+    const dateRe = /^\d{4}-\d{2}-\d{2}$/;
+    const where = [];
+    const params = [];
+    if (dateRe.test(from)) {
+      where.push("expense_date >= ?");
+      params.push(from);
+    }
+    if (dateRe.test(to)) {
+      where.push("expense_date <= ?");
+      params.push(to);
+    }
+    const whereSql = where.length ? `WHERE ${where.join(" AND ")}` : "";
+
     const [expenses] = await promisePool.query(
-      `SELECT id, expense_date AS date, description, category, amount, status, added_by, created_at, updated_at
+      `SELECT id, DATE_FORMAT(expense_date, '%Y-%m-%d') AS date, description, category, amount, status, added_by, created_at, updated_at
        FROM expenses
-       ORDER BY expense_date DESC, id DESC`
+       ${whereSql}
+       ORDER BY expense_date DESC, id DESC`,
+      params
     );
 
     res.json({
@@ -3574,7 +3591,7 @@ app.post("/api/expenses", async (req, res) => {
     console.log("Expense added with ID:", result.insertId);
 
     const [[newExpense]] = await promisePool.query(
-      `SELECT id, expense_date AS date, description, category, amount, status, added_by, created_at, updated_at
+      `SELECT id, DATE_FORMAT(expense_date, '%Y-%m-%d') AS date, description, category, amount, status, added_by, created_at, updated_at
        FROM expenses WHERE id = ?`,
       [result.insertId]
     );
@@ -3625,7 +3642,7 @@ app.put("/api/expenses/:id", async (req, res) => {
     }
 
     const [[updatedExpense]] = await promisePool.query(
-      `SELECT id, expense_date AS date, description, category, amount, status, added_by, created_at, updated_at
+      `SELECT id, DATE_FORMAT(expense_date, '%Y-%m-%d') AS date, description, category, amount, status, added_by, created_at, updated_at
        FROM expenses WHERE id = ?`,
       [id]
     );

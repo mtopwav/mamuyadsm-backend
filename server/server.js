@@ -3146,37 +3146,51 @@ app.put("/api/payments/:id/return", async (req, res) => {
 
     const newAmountReceived = Math.max(0, amountReceived - returnAmount);
     const newReturnAmount = existingReturn + returnAmount;
+    const wasApproved = String(payment.status || '').trim().toLowerCase() === 'approved';
 
-    // Restore spareparts quantities and reverse soldout counters
     let itemsToRestore = [];
     if (payment.items_json) {
       try {
         const parsed = JSON.parse(payment.items_json);
-        itemsToRestore = (Array.isArray(parsed) ? parsed : []).map((it) => ({
-          sparepart_id: parseInt(it.sparepart_id, 10),
-          quantity: parseInt(it.quantity, 10) || 0
-        }));
+        const list = Array.isArray(parsed)
+          ? parsed
+          : (parsed && Array.isArray(parsed.items) ? parsed.items : []);
+        itemsToRestore = list
+          .map((item) => ({
+            sparepart_id: parseInt(item.sparepart_id ?? item.sparePartId, 10),
+            quantity: parseInt(item.quantity, 10) || 1
+          }))
+          .filter((item) => item.sparepart_id);
       } catch {
         itemsToRestore = [];
       }
-    } else if (payment.sparepart_id) {
+    }
+    if (!itemsToRestore.length && payment.sparepart_id) {
       itemsToRestore = [{
         sparepart_id: parseInt(payment.sparepart_id, 10),
-        quantity: parseInt(payment.quantity, 10) || 0
+        quantity: parseInt(payment.quantity, 10) || 1
       }];
     }
 
-    for (const item of itemsToRestore) {
-      if (!item.sparepart_id || item.quantity <= 0) continue;
-      // Restore stock and soldout counter only; quantity_added unchanged.
-      await connection.query(
-        `UPDATE spareparts
-         SET quantity = quantity + ?,
-             soldout_quantity = GREATEST(0, COALESCE(soldout_quantity, 0) - ?),
-             updated_at = NOW()
-         WHERE id = ?`,
-        [item.quantity, item.quantity, item.sparepart_id]
-      );
+    const restored = [];
+    if (wasApproved) {
+      for (const item of itemsToRestore) {
+        if (!item.sparepart_id || item.quantity <= 0) continue;
+        const [sp] = await connection.query(
+          `SELECT id, quantity FROM spareparts WHERE id = ? FOR UPDATE`,
+          [item.sparepart_id]
+        );
+        if (sp.length === 0) continue;
+        await connection.query(
+          `UPDATE spareparts
+           SET quantity = quantity + ?,
+               soldout_quantity = GREATEST(0, COALESCE(soldout_quantity, 0) - ?),
+               updated_at = NOW()
+           WHERE id = ?`,
+          [item.quantity, item.quantity, item.sparepart_id]
+        );
+        restored.push({ sparepart_id: item.sparepart_id, quantity: item.quantity });
+      }
     }
 
     await connection.query(
@@ -3195,7 +3209,8 @@ app.put("/api/payments/:id/return", async (req, res) => {
         id: partId,
         status: 'Returned',
         amount_received: newAmountReceived,
-        return_amount: newReturnAmount
+        return_amount: newReturnAmount,
+        restored_items: restored
       }
     });
   } catch (error) {

@@ -3087,8 +3087,6 @@ app.put("/api/payments/:id/return", async (req, res) => {
     await ensurePaymentsTable();
     await ensureSparepartsTable();
     const partId = parseInt(req.params.id, 10);
-    const returnAmountRaw = req.body?.return_amount;
-    const returnAmount = parseFloat(returnAmountRaw);
 
     if (!partId) {
       return res.status(400).json({
@@ -3096,18 +3094,12 @@ app.put("/api/payments/:id/return", async (req, res) => {
         message: "Payment ID is required"
       });
     }
-    if (!Number.isFinite(returnAmount) || returnAmount <= 0) {
-      return res.status(400).json({
-        success: false,
-        message: "return_amount must be greater than 0"
-      });
-    }
 
     connection = await promisePool.getConnection();
     await connection.beginTransaction();
 
     const [rows] = await connection.query(
-      `SELECT id, status, amount_received, \`return\` AS return_amount, items_json, sparepart_id, quantity
+      `SELECT id, status, amount_received, \`return\` AS return_amount, items_json, sparepart_id, quantity, price
        FROM payments
        WHERE id = ?
        FOR UPDATE`,
@@ -3135,52 +3127,118 @@ app.put("/api/payments/:id/return", async (req, res) => {
 
     const amountReceived = Number(payment.amount_received) || 0;
     const existingReturn = Number(payment.return_amount) || 0;
-    if (returnAmount > amountReceived) {
+
+    let storedItems = [];
+    let rawItems = [];
+    if (payment.items_json) {
+      try {
+        const parsed = JSON.parse(payment.items_json);
+        rawItems = Array.isArray(parsed) ? parsed : [];
+        storedItems = rawItems.map((item) => ({
+          sparepart_id: parseInt(item.sparepart_id ?? item.sparePartId, 10),
+          quantity: parseInt(item.quantity, 10) || 0,
+          unit_price: parseFloat(item.unit_price ?? item.price) || 0
+        }));
+      } catch {
+        rawItems = [];
+        storedItems = [];
+      }
+    }
+    if (!storedItems.length && payment.sparepart_id) {
+      rawItems = [{
+        sparepart_id: parseInt(payment.sparepart_id, 10),
+        quantity: parseInt(payment.quantity, 10) || 0,
+        unit_price: parseFloat(payment.price) || 0
+      }];
+      storedItems = rawItems.map((item) => ({ ...item }));
+    }
+
+    const requestedItems = Array.isArray(req.body?.items) ? req.body.items : null;
+    let itemsToRestore = [];
+    let returnAmount = 0;
+
+    if (requestedItems) {
+      for (const reqItem of requestedItems) {
+        const index = Number(reqItem.index);
+        const qty = parseInt(reqItem.quantity, 10) || 0;
+        if (!Number.isInteger(index) || index < 0 || index >= storedItems.length) {
+          await connection.rollback();
+          connection.release();
+          return res.status(400).json({ success: false, message: "Invalid refund item" });
+        }
+        if (qty <= 0) continue;
+        const stored = storedItems[index];
+        if (!stored.sparepart_id) {
+          await connection.rollback();
+          connection.release();
+          return res.status(400).json({ success: false, message: "Refund item is missing a spare part" });
+        }
+        if (qty > stored.quantity) {
+          await connection.rollback();
+          connection.release();
+          return res.status(400).json({
+            success: false,
+            message: "Refund quantity cannot be greater than the sold quantity"
+          });
+        }
+        itemsToRestore.push({
+          index,
+          sparepart_id: stored.sparepart_id,
+          quantity: qty,
+          unit_price: stored.unit_price
+        });
+      }
+      if (!itemsToRestore.length) {
+        await connection.rollback();
+        connection.release();
+        return res.status(400).json({ success: false, message: "Select a quantity to refund" });
+      }
+      returnAmount = Math.round(
+        itemsToRestore.reduce((sum, item) => sum + item.quantity * item.unit_price, 0) * 100
+      ) / 100;
+    } else {
+      returnAmount = parseFloat(req.body?.return_amount);
+      itemsToRestore = storedItems
+        .map((item, index) => ({ index, ...item }))
+        .filter((item) => item.sparepart_id && item.quantity > 0);
+    }
+
+    if (!Number.isFinite(returnAmount) || returnAmount <= 0) {
       await connection.rollback();
       connection.release();
       return res.status(400).json({
         success: false,
-        message: "Return amount cannot be greater than amount received"
+        message: "Refund amount must be greater than 0"
+      });
+    }
+    if (returnAmount - amountReceived > 0.009) {
+      await connection.rollback();
+      connection.release();
+      return res.status(400).json({
+        success: false,
+        message: "Refund amount cannot be greater than amount received"
       });
     }
 
-    const newAmountReceived = Math.max(0, amountReceived - returnAmount);
-    const newReturnAmount = existingReturn + returnAmount;
+    const newAmountReceived = Math.max(0, Math.round((amountReceived - returnAmount) * 100) / 100);
+    const newReturnAmount = Math.round((existingReturn + returnAmount) * 100) / 100;
     const wasApproved = String(payment.status || '').trim().toLowerCase() === 'approved';
-
-    let itemsToRestore = [];
-    if (payment.items_json) {
-      try {
-        const parsed = JSON.parse(payment.items_json);
-        const list = Array.isArray(parsed)
-          ? parsed
-          : (parsed && Array.isArray(parsed.items) ? parsed.items : []);
-        itemsToRestore = list
-          .map((item) => ({
-            sparepart_id: parseInt(item.sparepart_id ?? item.sparePartId, 10),
-            quantity: parseInt(item.quantity, 10) || 1
-          }))
-          .filter((item) => item.sparepart_id);
-      } catch {
-        itemsToRestore = [];
-      }
-    }
-    if (!itemsToRestore.length && payment.sparepart_id) {
-      itemsToRestore = [{
-        sparepart_id: parseInt(payment.sparepart_id, 10),
-        quantity: parseInt(payment.quantity, 10) || 1
-      }];
-    }
 
     const restored = [];
     if (wasApproved) {
       for (const item of itemsToRestore) {
-        if (!item.sparepart_id || item.quantity <= 0) continue;
         const [sp] = await connection.query(
-          `SELECT id, quantity FROM spareparts WHERE id = ? FOR UPDATE`,
+          `SELECT id FROM spareparts WHERE id = ? FOR UPDATE`,
           [item.sparepart_id]
         );
-        if (sp.length === 0) continue;
+        if (sp.length === 0) {
+          await connection.rollback();
+          connection.release();
+          return res.status(404).json({
+            success: false,
+            message: `Spare part not found (ID: ${item.sparepart_id})`
+          });
+        }
         await connection.query(
           `UPDATE spareparts
            SET quantity = quantity + ?,
@@ -3189,15 +3247,46 @@ app.put("/api/payments/:id/return", async (req, res) => {
            WHERE id = ?`,
           [item.quantity, item.quantity, item.sparepart_id]
         );
-        restored.push({ sparepart_id: item.sparepart_id, quantity: item.quantity });
+        restored.push({
+          index: item.index,
+          sparepart_id: item.sparepart_id,
+          quantity: item.quantity
+        });
       }
     }
 
+    const refundedByIndex = new Map(itemsToRestore.map((item) => [item.index, item.quantity]));
+    const updatedItems = rawItems.map((item, index) => {
+      const refundedQty = refundedByIndex.get(index) || 0;
+      const nextQty = Math.max(0, (parseInt(item.quantity, 10) || 0) - refundedQty);
+      const unitPrice = parseFloat(item.unit_price ?? item.price) || 0;
+      return {
+        ...item,
+        quantity: nextQty,
+        total_amount: Math.round(nextQty * unitPrice * 100) / 100
+      };
+    });
+    const remainingQuantity = updatedItems.reduce((sum, item) => sum + (parseInt(item.quantity, 10) || 0), 0);
+    const fullyRefunded = remainingQuantity <= 0 || newAmountReceived <= 0;
+    const nextStatus = fullyRefunded ? 'Returned' : payment.status;
+
     await connection.query(
       `UPDATE payments
-       SET amount_received = ?, \`return\` = ?, status = 'Returned', updated_at = NOW()
+       SET amount_received = ?,
+           \`return\` = ?,
+           quantity = ?,
+           items_json = ?,
+           status = ?,
+           updated_at = NOW()
        WHERE id = ?`,
-      [newAmountReceived, newReturnAmount, partId]
+      [
+        newAmountReceived,
+        newReturnAmount,
+        remainingQuantity,
+        updatedItems.length ? JSON.stringify(updatedItems) : payment.items_json,
+        nextStatus,
+        partId
+      ]
     );
 
     await connection.commit();
@@ -3207,9 +3296,10 @@ app.put("/api/payments/:id/return", async (req, res) => {
       message: "Transaction returned successfully",
       payment: {
         id: partId,
-        status: 'Returned',
+        status: nextStatus,
         amount_received: newAmountReceived,
         return_amount: newReturnAmount,
+        quantity: remainingQuantity,
         restored_items: restored
       }
     });

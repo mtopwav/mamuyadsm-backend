@@ -3222,37 +3222,63 @@ app.put("/api/payments/:id/return", async (req, res) => {
 
     const newAmountReceived = Math.max(0, Math.round((amountReceived - returnAmount) * 100) / 100);
     const newReturnAmount = Math.round((existingReturn + returnAmount) * 100) / 100;
-    const wasApproved = String(payment.status || '').trim().toLowerCase() === 'approved';
 
+    await ensureStockHistoryTable();
     const restored = [];
-    if (wasApproved) {
-      for (const item of itemsToRestore) {
-        const [sp] = await connection.query(
-          `SELECT id FROM spareparts WHERE id = ? FOR UPDATE`,
-          [item.sparepart_id]
-        );
-        if (sp.length === 0) {
-          await connection.rollback();
-          connection.release();
-          return res.status(404).json({
-            success: false,
-            message: `Spare part not found (ID: ${item.sparepart_id})`
-          });
-        }
-        await connection.query(
-          `UPDATE spareparts
-           SET quantity = quantity + ?,
-               soldout_quantity = GREATEST(0, COALESCE(soldout_quantity, 0) - ?),
-               updated_at = NOW()
-           WHERE id = ?`,
-          [item.quantity, item.quantity, item.sparepart_id]
-        );
-        restored.push({
-          index: item.index,
-          sparepart_id: item.sparepart_id,
-          quantity: item.quantity
+    for (const item of itemsToRestore) {
+      const [sp] = await connection.query(
+        `SELECT id, quantity, part_name, part_number, wholesale_price, retail_price, status, location
+         FROM spareparts
+         WHERE id = ?
+         FOR UPDATE`,
+        [item.sparepart_id]
+      );
+      if (sp.length === 0) {
+        await connection.rollback();
+        connection.release();
+        return res.status(404).json({
+          success: false,
+          message: `Spare part not found (ID: ${item.sparepart_id})`
         });
       }
+      const row = sp[0];
+      const quantityBefore = parseInt(row.quantity, 10) || 0;
+      const quantityAfter = quantityBefore + item.quantity;
+      await connection.query(
+        `UPDATE spareparts
+         SET quantity = quantity + ?,
+             soldout_quantity = GREATEST(0, COALESCE(soldout_quantity, 0) - ?),
+             updated_at = NOW()
+         WHERE id = ?`,
+        [item.quantity, item.quantity, item.sparepart_id]
+      );
+      await connection.query(
+        `INSERT INTO stock_history
+         (sparepart_id, action, part_name, part_number, category_name, brand_name,
+          quantity_before, quantity_after, wholesale_price, retail_price, status, location, details)
+         VALUES (?, 'updated', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [
+          row.id,
+          row.part_name,
+          row.part_number,
+          null,
+          null,
+          quantityBefore,
+          quantityAfter,
+          row.wholesale_price,
+          row.retail_price,
+          row.status,
+          row.location,
+          `Refund on transaction #${partId}: +${item.quantity}`
+        ]
+      );
+      restored.push({
+        index: item.index,
+        sparepart_id: item.sparepart_id,
+        quantity: item.quantity,
+        quantity_before: quantityBefore,
+        quantity_after: quantityAfter
+      });
     }
 
     const refundedByIndex = new Map(itemsToRestore.map((item) => [item.index, item.quantity]));
